@@ -148,6 +148,11 @@ func (a SocialAccount) String() string {
 	)
 }
 
+// GoString redacts any encrypted token fields for %#v formatting.
+func (a SocialAccount) GoString() string {
+	return a.String()
+}
+
 func cloneSocialAccount(a SocialAccount) SocialAccount {
 	out := a
 	if a.AccessTokenEncrypted != nil {

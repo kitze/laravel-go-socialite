@@ -49,6 +49,11 @@ func (t Token) String() string {
 	return fmt.Sprintf("Token{AccessToken:%q, RefreshToken:%q, TokenType:%q, ExpiresIn:%d}", acc, ref, t.TokenType, t.ExpiresIn)
 }
 
+// GoString redacts OAuth token fields for %#v formatting.
+func (t Token) GoString() string {
+	return t.String()
+}
+
 // Profile is a normalized social user profile returned by OAuth callback / FetchProfile.
 // AccessToken and RefreshToken are omitted from JSON and redacted in String().
 type Profile struct {
@@ -80,6 +85,11 @@ func (p Profile) String() string {
 		"Profile{Provider:%q, Issuer:%q, ProviderUserID:%q, Name:%q, Nickname:%q, Email:%q, EmailVerified:%v, AccessToken:%q, RefreshToken:%q}",
 		p.Provider, p.Issuer, p.ProviderUserID, p.Name, p.Nickname, p.Email, p.EmailVerified, acc, ref,
 	)
+}
+
+// GoString redacts OAuth tokens for %#v formatting.
+func (p Profile) GoString() string {
+	return p.String()
 }
 
 // NormalizedEmail returns the trimmed lowercase email if present.
@@ -662,7 +672,8 @@ func exchangeOAuthCode(
 	if codeVerifier != "" {
 		form.Set("code_verifier", codeVerifier)
 	}
-	if !spec.UseBasicAuthForToken {
+	useBasic := spec.UseBasicAuthForToken && creds.ClientSecret != ""
+	if !useBasic {
 		form.Set("client_id", creds.ClientID)
 		if creds.ClientSecret != "" {
 			form.Set("client_secret", creds.ClientSecret)
@@ -676,8 +687,9 @@ func exchangeOAuthCode(
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "laravel-go-socialite")
-	if spec.UseBasicAuthForToken {
-		req.SetBasicAuth(creds.ClientID, creds.ClientSecret)
+	if useBasic {
+		// RFC 6749 §2.3.1: client_id and client_secret must be form-URL-encoded before Basic auth.
+		req.SetBasicAuth(url.QueryEscape(creds.ClientID), url.QueryEscape(creds.ClientSecret))
 	}
 
 	resp, err := client.Do(req)

@@ -2,13 +2,16 @@ package socialite_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -587,5 +590,176 @@ func TestAccountLinkingSecurityInvariants(t *testing.T) {
 	)
 	if !errors.Is(err, socialite.ErrEmailRequiresManualLink) {
 		t.Fatalf("gitlab.com trust must not apply to self-hosted gitlab: err=%v", err)
+	}
+}
+
+func TestSocialiteHardeningFixes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. GoString (%#v) redacts secrets on Token, Profile, ProviderCredentials, and SocialAccount.
+	tok := socialite.Token{AccessToken: "secret_acc_1", RefreshToken: "secret_ref_1", IDToken: "secret_id_1"}
+	prof := socialite.Profile{Provider: "github", ProviderUserID: "1", AccessToken: "secret_acc_2", RefreshToken: "secret_ref_2"}
+	creds := socialite.ProviderCredentials{ClientID: "cid", ClientSecret: "super_client_secret"}
+	acct := socialite.SocialAccount{ID: 1, UserID: "u", Provider: "github", AccessTokenEncrypted: socialite.NewEncryptedToken("enc_ct_1")}
+	dumped := fmt.Sprintf("%#v %#v %#v %#v", tok, prof, creds, acct)
+	for _, secret := range []string{"secret_acc_1", "secret_ref_1", "secret_id_1", "secret_acc_2", "secret_ref_2", "super_client_secret", "enc_ct_1"} {
+		if strings.Contains(dumped, secret) {
+			t.Fatalf("GoString (%%#v) leaked %q: %s", secret, dumped)
+		}
+	}
+
+	// 2. Standalone StoreTokens=true with custom Store and no StateSecret/TokenCipher must fail closed.
+	badCfg := socialite.DefaultConfig()
+	badCfg.Store = socialite.NewMemoryAccountStore()
+	badCfg.StoreTokens = true
+	if _, err := socialite.NewService(badCfg); !errors.Is(err, socialite.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for standalone StoreTokens without secret/cipher, got %v", err)
+	}
+
+	// 3. Config() clones mutable maps so concurrent RegisterProvider writes never race.
+	svc, err := socialite.NewService(socialite.DefaultConfig())
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range 50 {
+			_ = svc.RegisterProvider("custom", socialite.ProviderSpec{
+				Issuer: "https://id.example.test",
+				FetchUser: func(context.Context, *http.Client, string) (*socialite.Profile, error) {
+					return nil, nil
+				},
+			}, &socialite.ProviderCredentials{ClientID: fmt.Sprintf("cid-%d", i)})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			snap := svc.Config()
+			for k := range snap.Providers {
+				_ = k
+			}
+		}
+	}()
+	wg.Wait()
+
+	// 4. FetchProfile returning (nil, nil) returns ErrProvider instead of panicking.
+	if _, err := svc.FetchProfile(ctx, "custom", "tok"); !errors.Is(err, socialite.ErrProvider) {
+		t.Fatalf("FetchProfile(nil, nil) = %v, want ErrProvider", err)
+	}
+
+	// 5. Custom provider Spec.Issuer is resolved by FindLink and Unlink.
+	if _, err := svc.LinkAccount(ctx, "u-okta", &socialite.Profile{
+		Provider:       "custom",
+		Issuer:         "https://id.example.test",
+		ProviderUserID: "sub-99",
+	}); err != nil {
+		t.Fatalf("LinkAccount custom issuer: %v", err)
+	}
+	found, err := svc.FindLink(ctx, "custom", "sub-99")
+	if err != nil || found == nil || found.Issuer != "https://id.example.test" {
+		t.Fatalf("FindLink custom issuer = (%+v, %v)", found, err)
+	}
+	if err := svc.Unlink(ctx, "u-okta", "custom", true); err != nil {
+		t.Fatalf("Unlink custom issuer failed: %v", err)
+	}
+
+	// 6. Concurrent first logins via ResolveLogin create exactly 1 user (no orphans).
+	var created atomic.Int64
+	var loginWG sync.WaitGroup
+	for range 8 {
+		loginWG.Add(1)
+		go func() {
+			defer loginWG.Done()
+			_, err := svc.ResolveLogin(ctx,
+				&socialite.Profile{Provider: "x", ProviderUserID: "x-race-1"},
+				nil,
+				func(_ context.Context, _ socialite.RegistrationProfile) (string, error) {
+					time.Sleep(5 * time.Millisecond)
+					n := created.Add(1)
+					return fmt.Sprintf("u-race-%d", n), nil
+				},
+			)
+			if err != nil {
+				t.Errorf("concurrent ResolveLogin error: %v", err)
+			}
+		}()
+	}
+	loginWG.Wait()
+	if got := created.Load(); got != 1 {
+		t.Fatalf("concurrent first-login createUser calls = %d, want exact 1", got)
+	}
+
+	// 7. X public client (no secret) uses body client_id; confidential client form-URL-encodes Basic auth.
+	var sawPublicBodyClientID, sawEncodedBasic atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/public/token":
+			if r.Header.Get("Authorization") != "" {
+				http.Error(w, "unexpected auth header", http.StatusBadRequest)
+				return
+			}
+			_ = r.ParseForm()
+			if r.FormValue("client_id") == "pub_x_id" {
+				sawPublicBodyClientID.Store(true)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok_pub"})
+		case "/conf/token":
+			auth := r.Header.Get("Authorization")
+			raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(auth, "Basic "))
+			if err == nil && string(raw) == url.QueryEscape("tenant:app")+":"+url.QueryEscape("sec+1%2") {
+				sawEncodedBasic.Store(true)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok_conf"})
+		}
+	}))
+	defer ts.Close()
+
+	xCfg := socialite.DefaultConfig()
+	xCfg.HTTPClient = ts.Client()
+	xCfg.Providers[socialite.ProviderX] = socialite.ProviderCredentials{
+		ClientID: "pub_x_id",
+		TokenURL: ts.URL + "/public/token",
+	}
+	xSvc, err := socialite.NewService(xCfg)
+	if err != nil {
+		t.Fatalf("NewService x public: %v", err)
+	}
+	if _, err := xSvc.ExchangeCode(ctx, socialite.ProviderX, "code1", "verifier1", "https://app.test/cb"); err != nil {
+		t.Fatalf("X public client ExchangeCode failed: %v", err)
+	}
+	if !sawPublicBodyClientID.Load() {
+		t.Fatal("X public client did not send client_id in form body without Basic auth")
+	}
+
+	xConfCfg := socialite.DefaultConfig()
+	xConfCfg.HTTPClient = ts.Client()
+	xConfCfg.Providers[socialite.ProviderX] = socialite.ProviderCredentials{
+		ClientID:     "tenant:app",
+		ClientSecret: "sec+1%2",
+		TokenURL:     ts.URL + "/conf/token",
+	}
+	xConfSvc, err := socialite.NewService(xConfCfg)
+	if err != nil {
+		t.Fatalf("NewService x conf: %v", err)
+	}
+	if _, err := xConfSvc.ExchangeCode(ctx, socialite.ProviderX, "code2", "verifier2", "https://app.test/cb"); err != nil {
+		t.Fatalf("X confidential client ExchangeCode failed: %v", err)
+	}
+	if !sawEncodedBasic.Load() {
+		t.Fatal("X confidential client did not RFC 6749 form-URL-encode Basic auth credentials")
+	}
+
+	// 8. Callback sanitizes malicious error query parameter (no newline/control reflection).
+	req := httptest.NewRequest(http.MethodGet, "https://app.test/auth/github/callback?error=bad%0d%0ainjected+line", nil)
+	_, err = xSvc.Callback(web.NewRequest(req), socialite.ProviderGitHub)
+	if !errors.Is(err, socialite.ErrAccessDenied) {
+		t.Fatalf("expected ErrAccessDenied, got %v", err)
+	}
+	if strings.Contains(err.Error(), "\n") || strings.Contains(err.Error(), "\r") || strings.Contains(err.Error(), "injected") {
+		t.Fatalf("Callback reflected unsanitized error param: %q", err.Error())
 	}
 }

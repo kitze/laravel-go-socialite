@@ -50,6 +50,11 @@ func (p ProviderCredentials) String() string {
 	return fmt.Sprintf("ProviderCredentials{ClientID:%q, ClientSecret:%q, RedirectURI:%q}", p.ClientID, secret, p.RedirectURI)
 }
 
+// GoString redacts ClientSecret for %#v formatting.
+func (p ProviderCredentials) GoString() string {
+	return p.String()
+}
+
 // Config configures the Socialite OAuth2 & account-linking package.
 type Config struct {
 	// TrustedEmailLinkingProviders is a comma-separated allowlist of providers permitted to

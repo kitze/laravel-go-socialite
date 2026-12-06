@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -65,6 +66,17 @@ func (laravelCryptCipher) Decrypt(ctx context.Context, ciphertext string) (strin
 	return crypt.DecryptString(ctx, ciphertext)
 }
 
+type identityLockKey struct {
+	provider       string
+	issuer         string
+	providerUserID string
+}
+
+type identityLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // Socialite is the Laravel package & service managing OAuth 2.0 PKCE flows and linked accounts.
 type Socialite struct {
 	configure []func(*Config)
@@ -77,6 +89,9 @@ type Socialite struct {
 	httpClient *http.Client
 	stateKey   string
 	nowFn      func() time.Time
+
+	idLocksMu sync.Mutex
+	idLocks   map[identityLockKey]*identityLockEntry
 }
 
 // New creates a new Socialite package. Each configure callback modifies the settings read from
@@ -196,6 +211,9 @@ func (s *Socialite) init(cfg Config, inLaravel bool) error {
 
 	stateKey := strings.TrimSpace(cfg.StateSecret)
 	if stateKey == "" {
+		if !inLaravel && cfg.StoreTokens && cfg.Store != nil && cfg.TokenCipher == nil {
+			return wrapError(ErrInvalidConfig, "StateSecret or TokenCipher is required when StoreTokens is enabled with a custom Store", nil)
+		}
 		// Ephemeral per-process fallback secret if standalone caller omitted StateSecret.
 		buf := make([]byte, 32)
 		if _, err := rand.Read(buf); err != nil {
@@ -228,9 +246,15 @@ func (s *Socialite) init(cfg Config, inLaravel bool) error {
 		nowFn = time.Now
 	}
 
+	clonedCfg := cloneConfig(cfg)
+	clonedSpecs := make(map[string]ProviderSpec, len(specs))
+	for k, sp := range specs {
+		clonedSpecs[k] = cloneProviderSpec(sp)
+	}
+
 	s.mu.Lock()
-	s.cfg = cfg
-	s.specs = specs
+	s.cfg = clonedCfg
+	s.specs = clonedSpecs
 	s.store = store
 	s.cipher = tokCipher
 	s.httpClient = client
@@ -244,7 +268,7 @@ func (s *Socialite) init(cfg Config, inLaravel bool) error {
 func (s *Socialite) Config() Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.cfg
+	return cloneConfig(s.cfg)
 }
 
 // RegisterProvider dynamically adds or replaces a provider specification and optional credentials.
@@ -253,6 +277,7 @@ func (s *Socialite) RegisterProvider(name string, spec ProviderSpec, creds *Prov
 	if err != nil {
 		return err
 	}
+	spec = cloneProviderSpec(spec)
 	spec.Name = norm
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -264,9 +289,70 @@ func (s *Socialite) RegisterProvider(name string, spec ProviderSpec, creds *Prov
 		if s.cfg.Providers == nil {
 			s.cfg.Providers = make(map[string]ProviderCredentials)
 		}
-		s.cfg.Providers[norm] = *creds
+		s.cfg.Providers[norm] = cloneProviderCredentials(*creds)
 	}
 	return nil
+}
+
+func cloneProviderCredentials(c ProviderCredentials) ProviderCredentials {
+	c.Scopes = slices.Clone(c.Scopes)
+	return c
+}
+
+func cloneProviderSpec(sp ProviderSpec) ProviderSpec {
+	sp.DefaultScopes = slices.Clone(sp.DefaultScopes)
+	return sp
+}
+
+func cloneConfig(cfg Config) Config {
+	out := cfg
+	if cfg.CookieSecure != nil {
+		v := *cfg.CookieSecure
+		out.CookieSecure = &v
+	}
+	if cfg.Providers != nil {
+		out.Providers = make(map[string]ProviderCredentials, len(cfg.Providers))
+		for k, v := range cfg.Providers {
+			out.Providers[k] = cloneProviderCredentials(v)
+		}
+	}
+	if cfg.CustomSpecs != nil {
+		out.CustomSpecs = make(map[string]ProviderSpec, len(cfg.CustomSpecs))
+		for k, v := range cfg.CustomSpecs {
+			out.CustomSpecs[k] = cloneProviderSpec(v)
+		}
+	}
+	return out
+}
+
+func (s *Socialite) lockIdentity(provider, issuer, providerUserID string) func() {
+	key := identityLockKey{
+		provider:       provider,
+		issuer:         issuer,
+		providerUserID: providerUserID,
+	}
+	s.idLocksMu.Lock()
+	if s.idLocks == nil {
+		s.idLocks = make(map[identityLockKey]*identityLockEntry)
+	}
+	entry, ok := s.idLocks[key]
+	if !ok {
+		entry = &identityLockEntry{}
+		s.idLocks[key] = entry
+	}
+	entry.refs++
+	s.idLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.idLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(s.idLocks, key)
+		}
+		s.idLocksMu.Unlock()
+	}
 }
 
 // AuthorizeURL builds the provider's OAuth 2.0 PKCE (S256) authorization URL.
@@ -377,7 +463,7 @@ func (s *Socialite) Callback(r *web.Request, provider string) (*Profile, error) 
 
 	q := r.URL.Query()
 	if oauthErr := strings.TrimSpace(q.Get("error")); oauthErr != "" {
-		return nil, wrapError(ErrAccessDenied, oauthErr, nil)
+		return nil, wrapError(ErrAccessDenied, sanitizeOAuthErrorCode(oauthErr), nil)
 	}
 
 	code := strings.TrimSpace(q.Get("code"))
@@ -476,6 +562,9 @@ func (s *Socialite) FetchProfile(ctx context.Context, provider, accessToken stri
 	if err != nil {
 		return nil, err
 	}
+	if profile == nil {
+		return nil, wrapError(ErrProvider, "provider fetcher returned no profile", nil)
+	}
 	profile.Provider = norm
 	if profile.Issuer == "" && spec.Issuer != "" {
 		profile.Issuer = spec.Issuer
@@ -530,6 +619,7 @@ func (v *validatedProfile) toRegistrationProfile() RegistrationProfile {
 func (s *Socialite) resolveIssuer(provider, explicitIssuer string) (string, error) {
 	s.mu.RLock()
 	cfg := s.cfg
+	spec, hasSpec := s.specs[provider]
 	s.mu.RUnlock()
 
 	explicit := strings.TrimSpace(explicitIssuer)
@@ -553,6 +643,9 @@ func (s *Socialite) resolveIssuer(provider, explicitIssuer string) (string, erro
 		return issuer, nil
 	}
 
+	if explicit == "" && hasSpec {
+		explicit = strings.TrimSpace(spec.Issuer)
+	}
 	if explicit != "" {
 		if len(explicit) > maxIssuerBytes || hasASCIIControl(explicit) {
 			return "", wrapError(ErrInvalidInput, fmt.Sprintf("issuer must be at most %d non-control bytes", maxIssuerBytes), nil)
@@ -560,6 +653,20 @@ func (s *Socialite) resolveIssuer(provider, explicitIssuer string) (string, erro
 		return explicit, nil
 	}
 	return "", nil
+}
+
+func sanitizeOAuthErrorCode(raw string) string {
+	if len(raw) == 0 || len(raw) > 64 {
+		return "provider_error"
+	}
+	for i := 0; i < len(raw); i++ {
+		b := raw[i]
+		isValid := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+		if !isValid {
+			return "provider_error"
+		}
+	}
+	return raw
 }
 
 func (s *Socialite) validateProfile(ctx context.Context, profile *Profile) (*validatedProfile, error) {
@@ -775,6 +882,9 @@ func (s *Socialite) LinkAccount(ctx context.Context, userID string, profile *Pro
 		return SocialAccount{}, err
 	}
 
+	unlock := s.lockIdentity(validated.provider, validated.issuer, validated.providerUserID)
+	defer unlock()
+
 	existing, err := s.FindLinkWithIssuer(ctx, validated.provider, validated.issuer, validated.providerUserID)
 	if err != nil {
 		return SocialAccount{}, err
@@ -812,6 +922,9 @@ func (s *Socialite) ResolveLogin(
 	if err != nil {
 		return nil, err
 	}
+
+	unlock := s.lockIdentity(validated.provider, validated.issuer, validated.providerUserID)
+	defer unlock()
 
 	// 1. Existing link wins immediately via update-only refresh.
 	existing, err := s.FindLinkWithIssuer(ctx, validated.provider, validated.issuer, validated.providerUserID)
