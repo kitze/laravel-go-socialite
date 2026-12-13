@@ -1,6 +1,7 @@
 package socialite
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -107,6 +108,12 @@ type Config struct {
 
 	// Store persists social account links. Defaults to an in-memory MemoryAccountStore.
 	Store AccountStore
+
+	// RunInTransaction optionally executes ResolveLogin's lookup, user creation, and account linking
+	// inside a single database transaction. The callback receives a transaction-bound context that is
+	// passed to both AccountStore operations and ResolveLogin callbacks. When nil, ResolveLogin checks
+	// whether Store implements TransactionalAccountStore.
+	RunInTransaction func(ctx context.Context, fn func(ctx context.Context) error) error
 
 	// TokenCipher encrypts/decrypts OAuth tokens when StoreTokens is true.
 	// When nil, Register uses Laravel's crypt package (or an AES-GCM cipher derived from StateSecret).

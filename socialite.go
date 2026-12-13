@@ -73,8 +73,15 @@ type identityLockKey struct {
 }
 
 type identityLockEntry struct {
-	mu   sync.Mutex
+	sem  chan struct{}
 	refs int
+}
+
+type heldIdentityLocksKey struct{}
+
+type heldIdentityLock struct {
+	svc *Socialite
+	key identityLockKey
 }
 
 // Socialite is the Laravel package & service managing OAuth 2.0 PKCE flows and linked accounts.
@@ -195,13 +202,21 @@ func (s *Socialite) init(cfg Config, inLaravel bool) error {
 		specs[ProviderLinear] = linearSpec(cfg.Providers[ProviderLinear])
 		specs[ProviderX] = xSpec(cfg.Providers[ProviderX])
 	}
+	seenCustom := make(map[string]struct{}, len(cfg.CustomSpecs))
+	normalizedCustom := make(map[string]ProviderSpec, len(cfg.CustomSpecs))
 	for name, spec := range cfg.CustomSpecs {
 		norm, err := normalizeProvider(name)
 		if err != nil {
-			return err
+			return wrapError(ErrInvalidConfig, "invalid custom provider name", err)
 		}
+		if _, exists := seenCustom[norm]; exists {
+			return wrapError(ErrInvalidConfig, "duplicate normalized custom provider: "+norm, nil)
+		}
+		seenCustom[norm] = struct{}{}
+		spec = cloneProviderSpec(spec)
 		spec.Name = norm
 		specs[norm] = spec
+		normalizedCustom[norm] = cloneProviderSpec(spec)
 	}
 
 	store := cfg.Store
@@ -247,6 +262,7 @@ func (s *Socialite) init(cfg Config, inLaravel bool) error {
 	}
 
 	clonedCfg := cloneConfig(cfg)
+	clonedCfg.CustomSpecs = normalizedCustom
 	clonedSpecs := make(map[string]ProviderSpec, len(specs))
 	for k, sp := range specs {
 		clonedSpecs[k] = cloneProviderSpec(sp)
@@ -285,6 +301,10 @@ func (s *Socialite) RegisterProvider(name string, spec ProviderSpec, creds *Prov
 		s.specs = make(map[string]ProviderSpec)
 	}
 	s.specs[norm] = spec
+	if s.cfg.CustomSpecs == nil {
+		s.cfg.CustomSpecs = make(map[string]ProviderSpec)
+	}
+	s.cfg.CustomSpecs[norm] = cloneProviderSpec(spec)
 	if creds != nil {
 		if s.cfg.Providers == nil {
 			s.cfg.Providers = make(map[string]ProviderCredentials)
@@ -325,34 +345,69 @@ func cloneConfig(cfg Config) Config {
 	return out
 }
 
-func (s *Socialite) lockIdentity(provider, issuer, providerUserID string) func() {
+func (s *Socialite) lockIdentity(ctx context.Context, provider, issuer, providerUserID string) (context.Context, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	key := identityLockKey{
 		provider:       provider,
 		issuer:         issuer,
 		providerUserID: providerUserID,
 	}
+	held, _ := ctx.Value(heldIdentityLocksKey{}).([]heldIdentityLock)
+	for _, h := range held {
+		if h.svc == s && h.key == key {
+			return nil, nil, wrapError(ErrCallback, "re-entrant operation on locked social identity", nil)
+		}
+	}
+
 	s.idLocksMu.Lock()
 	if s.idLocks == nil {
 		s.idLocks = make(map[identityLockKey]*identityLockEntry)
 	}
 	entry, ok := s.idLocks[key]
 	if !ok {
-		entry = &identityLockEntry{}
+		entry = &identityLockEntry{sem: make(chan struct{}, 1)}
 		s.idLocks[key] = entry
 	}
 	entry.refs++
 	s.idLocksMu.Unlock()
 
-	entry.mu.Lock()
-	return func() {
-		entry.mu.Unlock()
-		s.idLocksMu.Lock()
-		entry.refs--
-		if entry.refs == 0 {
-			delete(s.idLocks, key)
+	select {
+	case entry.sem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-entry.sem
+			s.releaseIdentityRef(key, entry)
+			return nil, nil, err
 		}
-		s.idLocksMu.Unlock()
+		nextHeld := make([]heldIdentityLock, len(held)+1)
+		copy(nextHeld, held)
+		nextHeld[len(held)] = heldIdentityLock{svc: s, key: key}
+		lockCtx := context.WithValue(ctx, heldIdentityLocksKey{}, nextHeld)
+		var once sync.Once
+		unlock := func() {
+			once.Do(func() {
+				<-entry.sem
+				s.releaseIdentityRef(key, entry)
+			})
+		}
+		return lockCtx, unlock, nil
+	case <-ctx.Done():
+		s.releaseIdentityRef(key, entry)
+		return nil, nil, ctx.Err()
 	}
+}
+
+func (s *Socialite) releaseIdentityRef(key identityLockKey, entry *identityLockEntry) {
+	s.idLocksMu.Lock()
+	entry.refs--
+	if entry.refs == 0 && s.idLocks[key] == entry {
+		delete(s.idLocks, key)
+	}
+	s.idLocksMu.Unlock()
 }
 
 // AuthorizeURL builds the provider's OAuth 2.0 PKCE (S256) authorization URL.
@@ -384,9 +439,13 @@ func (s *Socialite) AuthorizeURL(provider, state, codeChallenge string, opts ...
 	q.Set("code_challenge", codeChallenge)
 	q.Set("code_challenge_method", "S256")
 
+	separator := spec.ScopeSeparator
+	if separator == "" {
+		separator = " "
+	}
 	scopes := mergeScopes(spec.DefaultScopes, creds.Scopes, o.scopes)
 	if len(scopes) > 0 {
-		q.Set("scope", strings.Join(scopes, " "))
+		q.Set("scope", strings.Join(scopes, separator))
 	}
 
 	for k, v := range o.params {
@@ -426,8 +485,9 @@ func (s *Socialite) Redirect(r *web.Request, provider string, opts ...AuthOption
 	s.mu.RLock()
 	cfg := s.cfg
 	secret := s.stateKey
-	now := s.nowFn()
+	nowFn := s.nowFn
 	s.mu.RUnlock()
+	now := nowFn()
 
 	payload := OAuthStatePayload{
 		State:        state,
@@ -478,8 +538,9 @@ func (s *Socialite) Callback(r *web.Request, provider string) (*Profile, error) 
 	s.mu.RLock()
 	cfg := s.cfg
 	secret := s.stateKey
-	now := s.nowFn()
+	nowFn := s.nowFn
 	s.mu.RUnlock()
+	now := nowFn()
 
 	rawCookie := r.CookieValue(cfg.normalizedStateCookieName())
 	if rawCookie == "" {
@@ -534,8 +595,9 @@ func (s *Socialite) ExchangeCode(ctx context.Context, provider, code, codeVerifi
 	}
 	s.mu.RLock()
 	client := s.httpClient
-	now := s.nowFn()
+	nowFn := s.nowFn
 	s.mu.RUnlock()
+	now := nowFn()
 	return exchangeOAuthCode(ctx, client, spec, creds, code, codeVerifier, redirectURI, now.Unix())
 }
 
@@ -560,7 +622,11 @@ func (s *Socialite) FetchProfile(ctx context.Context, provider, accessToken stri
 	}
 	profile, err := spec.FetchUser(ctx, client, accessToken)
 	if err != nil {
-		return nil, err
+		var providerErr *Error
+		if errors.As(err, &providerErr) {
+			return nil, err
+		}
+		return nil, redactedError(ErrProvider, err)
 	}
 	if profile == nil {
 		return nil, wrapError(ErrProvider, "provider fetcher returned no profile", nil)
@@ -845,8 +911,9 @@ func (s *Socialite) refreshExistingValidated(ctx context.Context, accountID int6
 	s.mu.RLock()
 	store := s.store
 	storeTokens := s.cfg.StoreTokens
-	now := s.nowFn()
+	nowFn := s.nowFn
 	s.mu.RUnlock()
+	now := nowFn()
 
 	acc, err := store.RefreshExisting(ctx, accountID, userID, RefreshUpdate{
 		Provider:       v.provider,
@@ -882,10 +949,13 @@ func (s *Socialite) LinkAccount(ctx context.Context, userID string, profile *Pro
 		return SocialAccount{}, err
 	}
 
-	unlock := s.lockIdentity(validated.provider, validated.issuer, validated.providerUserID)
+	lockCtx, unlock, err := s.lockIdentity(ctx, validated.provider, validated.issuer, validated.providerUserID)
+	if err != nil {
+		return SocialAccount{}, err
+	}
 	defer unlock()
 
-	existing, err := s.FindLinkWithIssuer(ctx, validated.provider, validated.issuer, validated.providerUserID)
+	existing, err := s.FindLinkWithIssuer(lockCtx, validated.provider, validated.issuer, validated.providerUserID)
 	if err != nil {
 		return SocialAccount{}, err
 	}
@@ -893,13 +963,13 @@ func (s *Socialite) LinkAccount(ctx context.Context, userID string, profile *Pro
 		if existing.UserID != uid {
 			return SocialAccount{}, ErrAlreadyLinkedToAnotherUser
 		}
-		return s.refreshExistingValidated(ctx, existing.ID, uid, validated)
+		return s.refreshExistingValidated(lockCtx, existing.ID, uid, validated)
 	}
 
 	s.mu.RLock()
 	store := s.store
 	s.mu.RUnlock()
-	hasProvider, err := store.UserHasProvider(ctx, uid, validated.provider, validated.issuer)
+	hasProvider, err := store.UserHasProvider(lockCtx, uid, validated.provider, validated.issuer)
 	if err != nil {
 		return SocialAccount{}, redactedError(ErrStorage, err)
 	}
@@ -907,7 +977,7 @@ func (s *Socialite) LinkAccount(ctx context.Context, userID string, profile *Pro
 		return SocialAccount{}, ErrProviderAlreadyLinked
 	}
 
-	return s.insertValidated(ctx, uid, validated)
+	return s.insertValidated(lockCtx, uid, validated)
 }
 
 // ResolveLogin resolves an OAuth profile into an existing linked user, a verified-email link,
@@ -923,46 +993,116 @@ func (s *Socialite) ResolveLogin(
 		return nil, err
 	}
 
-	unlock := s.lockIdentity(validated.provider, validated.issuer, validated.providerUserID)
-	defer unlock()
-
-	// 1. Existing link wins immediately via update-only refresh.
-	existing, err := s.FindLinkWithIssuer(ctx, validated.provider, validated.issuer, validated.providerUserID)
+	lockCtx, unlock, err := s.lockIdentity(ctx, validated.provider, validated.issuer, validated.providerUserID)
 	if err != nil {
 		return nil, err
 	}
-	if existing != nil {
-		refreshed, err := s.refreshExistingValidated(ctx, existing.ID, existing.UserID, validated)
-		if err != nil {
-			return nil, err
-		}
-		return &Resolution{
-			Kind:    ResolutionExistingLink,
-			UserID:  refreshed.UserID,
-			Account: refreshed,
-		}, nil
-	}
+	defer unlock()
 
 	s.mu.RLock()
 	cfg := s.cfg
 	store := s.store
 	s.mu.RUnlock()
 
+	txRunner := cfg.RunInTransaction
+	if txRunner == nil {
+		if txStore, ok := store.(TransactionalAccountStore); ok {
+			txRunner = txStore.WithTransaction
+		}
+	}
+
+	if txRunner == nil {
+		res, _, err := s.resolveLoginLocked(lockCtx, validated, cfg, store, findUserByEmail, createUser)
+		return res, err
+	}
+
+	var res *Resolution
+	var createdConflict bool
+	err = txRunner(lockCtx, func(txCtx context.Context) error {
+		var stepErr error
+		res, createdConflict, stepErr = s.resolveLoginLocked(txCtx, validated, cfg, store, findUserByEmail, createUser)
+		return stepErr
+	})
+	if err != nil {
+		// If a concurrent instance won a first-login registration race for the same provider identity,
+		// our transaction rolled back the duplicate user; converge cleanly to the winning link.
+		if createdConflict && errors.Is(err, ErrAlreadyLinkedToAnotherUser) {
+			var refreshed *Resolution
+			retryErr := txRunner(lockCtx, func(txCtx context.Context) error {
+				existing, findErr := s.FindLinkWithIssuer(txCtx, validated.provider, validated.issuer, validated.providerUserID)
+				if findErr != nil {
+					return findErr
+				}
+				if existing == nil {
+					return err
+				}
+				acc, refErr := s.refreshExistingValidated(txCtx, existing.ID, existing.UserID, validated)
+				if refErr != nil {
+					return refErr
+				}
+				refreshed = &Resolution{
+					Kind:    ResolutionExistingLink,
+					UserID:  acc.UserID,
+					Account: acc,
+				}
+				return nil
+			})
+			if retryErr == nil && refreshed != nil {
+				return refreshed, nil
+			}
+		}
+		return nil, err
+	}
+	return res, nil
+}
+
+func (s *Socialite) resolveLoginLocked(
+	ctx context.Context,
+	validated *validatedProfile,
+	cfg Config,
+	store AccountStore,
+	findUserByEmail func(ctx context.Context, email string) (*ExistingEmailUser, error),
+	createUser func(ctx context.Context, reg RegistrationProfile) (string, error),
+) (*Resolution, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+
+	// 1. Existing link wins immediately via update-only refresh.
+	existing, err := s.FindLinkWithIssuer(ctx, validated.provider, validated.issuer, validated.providerUserID)
+	if err != nil {
+		return nil, false, err
+	}
+	if existing != nil {
+		refreshed, err := s.refreshExistingValidated(ctx, existing.ID, existing.UserID, validated)
+		if err != nil {
+			return nil, false, err
+		}
+		return &Resolution{
+			Kind:    ResolutionExistingLink,
+			UserID:  refreshed.UserID,
+			Account: refreshed,
+		}, false, nil
+	}
+
 	// 2 & 3. Check for existing local account matching normalized email.
 	if validated.email != "" && findUserByEmail != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
 		existingUser, err := findUserByEmail(ctx, validated.email)
 		if err != nil {
-			return nil, redactedError(ErrCallback, err)
+			return nil, false, redactedError(ErrCallback, err)
 		}
 		if existingUser != nil {
 			existingUserID, err := validateUserID(existingUser.UserID)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			providerKey := validated.providerKey()
 			alreadyHasProvider, err := store.UserHasProvider(ctx, existingUserID, validated.provider, validated.issuer)
 			if err != nil {
-				return nil, redactedError(ErrStorage, err)
+				return nil, false, redactedError(ErrStorage, err)
 			}
 
 			// ALL FOUR invariants must hold before verified-email auto-linking!
@@ -973,46 +1113,49 @@ func (s *Socialite) ResolveLogin(
 				account, err := s.insertValidated(ctx, existingUserID, validated)
 				if err != nil {
 					if errors.Is(err, ErrProviderAlreadyLinked) {
-						return nil, ErrEmailRequiresManualLink
+						return nil, false, ErrEmailRequiresManualLink
 					}
-					return nil, err
+					return nil, false, err
 				}
 				return &Resolution{
 					Kind:    ResolutionLinkedByVerifiedEmail,
 					UserID:  account.UserID,
 					Account: account,
-				}, nil
+				}, false, nil
 			}
-			return nil, ErrEmailRequiresManualLink
+			return nil, false, ErrEmailRequiresManualLink
 		}
 	}
 
 	// 4. Enforce registration toggle.
 	if !cfg.AllowRegistration {
-		return nil, ErrRegistrationDisabled
+		return nil, false, ErrRegistrationDisabled
 	}
 	if createUser == nil {
-		return nil, redactedError(ErrCallback, errors.New("createUser callback is nil"))
+		return nil, false, redactedError(ErrCallback, errors.New("createUser callback is nil"))
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
 	}
 
 	// 5. Create user from token-free RegistrationProfile and claim link.
 	rawUserID, err := createUser(ctx, validated.toRegistrationProfile())
 	if err != nil {
-		return nil, redactedError(ErrCallback, err)
+		return nil, false, redactedError(ErrCallback, err)
 	}
 	newUserID, err := validateUserID(rawUserID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	account, err := s.insertValidated(ctx, newUserID, validated)
 	if err != nil {
-		return nil, err
+		return nil, errors.Is(err, ErrAlreadyLinkedToAnotherUser), err
 	}
 	return &Resolution{
 		Kind:    ResolutionCreated,
 		UserID:  account.UserID,
 		Account: account,
-	}, nil
+	}, false, nil
 }
 
 // Unlink removes a user's linked social account for provider (enforcing last-auth-method guard).
@@ -1081,8 +1224,9 @@ func (s *Socialite) UnlinkAllForUser(ctx context.Context, userID string) (int64,
 func (s *Socialite) PurgeAllStoredTokens(ctx context.Context) (int64, error) {
 	s.mu.RLock()
 	store := s.store
-	now := s.nowFn()
+	nowFn := s.nowFn
 	s.mu.RUnlock()
+	now := nowFn()
 	n, err := store.PurgeAllStoredTokens(ctx, now)
 	if err != nil {
 		return 0, redactedError(ErrStorage, err)
@@ -1093,8 +1237,9 @@ func (s *Socialite) PurgeAllStoredTokens(ctx context.Context) (int64, error) {
 func (s *Socialite) insertValidated(ctx context.Context, userID string, v *validatedProfile) (SocialAccount, error) {
 	s.mu.RLock()
 	store := s.store
-	now := s.nowFn()
+	nowFn := s.nowFn
 	s.mu.RUnlock()
+	now := nowFn()
 
 	acc, err := store.Insert(ctx, SocialAccount{
 		UserID:                userID,

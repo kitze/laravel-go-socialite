@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -23,7 +24,18 @@ const (
 	ProviderX       = "x"
 )
 
-const maxProviderResponseBytes = 1 << 20 // 1 MiB
+const (
+	maxProviderResponseBytes = 1 << 20 // 1 MiB
+	maxGitHubEmailPages      = 10
+)
+
+type providerHTTPError struct {
+	statusCode int
+}
+
+func (e *providerHTTPError) Error() string {
+	return fmt.Sprintf("provider returned HTTP %d", e.statusCode)
+}
 
 // Token holds OAuth 2.0 tokens returned from the token endpoint.
 // String redacts AccessToken and RefreshToken.
@@ -104,6 +116,8 @@ type ProviderSpec struct {
 	AuthorizeURL  string
 	TokenURL      string
 	DefaultScopes []string
+	// ScopeSeparator joins OAuth scopes in AuthorizeURL (defaults to " " when empty; e.g. "," for Linear).
+	ScopeSeparator string
 	// UseBasicAuthForToken sends client_id:client_secret via HTTP Basic auth (required by X OAuth2 confidential clients).
 	UseBasicAuthForToken bool
 	// FetchUser fetches the normalized Profile given a valid access token and HTTP client.
@@ -198,10 +212,11 @@ func linearSpec(creds ProviderCredentials) ProviderSpec {
 	userURL := firstNonEmpty(creds.UserURL, "https://api.linear.app/graphql")
 
 	return ProviderSpec{
-		Name:          ProviderLinear,
-		AuthorizeURL:  authURL,
-		TokenURL:      tokenURL,
-		DefaultScopes: []string{"read"},
+		Name:           ProviderLinear,
+		AuthorizeURL:   authURL,
+		TokenURL:       tokenURL,
+		DefaultScopes:  []string{"read"},
+		ScopeSeparator: ",",
 		FetchUser: func(ctx context.Context, client *http.Client, accessToken string) (*Profile, error) {
 			payload := map[string]string{
 				"query": "{ viewer { id name displayName email avatarUrl } }",
@@ -257,11 +272,18 @@ func fetchGitHubProfile(ctx context.Context, client *http.Client, accessToken, u
 	var email string
 	var verified bool
 
-	emails, err := getJSONArray(ctx, client, emailsURL, accessToken)
-	if err == nil {
+	emails, err := fetchGitHubEmails(ctx, client, emailsURL, accessToken)
+	if err != nil {
+		// Only treat 403/404 on the optional /user/emails resource (e.g. token lacks user:email scope)
+		// as an absent email list; propagate transport errors, cancellation, 429, 5xx, and bad JSON.
+		var httpErr *providerHTTPError
+		if !errors.As(err, &httpErr) || (httpErr.statusCode != http.StatusForbidden && httpErr.statusCode != http.StatusNotFound) {
+			return nil, wrapError(ErrProvider, "could not fetch GitHub emails", err)
+		}
+	} else {
 		email, verified = ResolveGitHubEmail(emails)
 	}
-	// Fallback to /user email ONLY as unverified if /user/emails returned nothing.
+	// Fallback to /user email ONLY as unverified if /user/emails returned nothing or lacked scope.
 	if email == "" {
 		if fallback := nonEmptyMapString(raw, "email"); fallback != "" {
 			email = fallback
@@ -566,7 +588,7 @@ func getJSONObject(ctx context.Context, client *http.Client, targetURL, accessTo
 		return nil, fmt.Errorf("provider response exceeded %d bytes", maxProviderResponseBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("provider returned HTTP %d", resp.StatusCode)
+		return nil, &providerHTTPError{statusCode: resp.StatusCode}
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(body))
@@ -578,10 +600,10 @@ func getJSONObject(ctx context.Context, client *http.Client, targetURL, accessTo
 	return out, nil
 }
 
-func getJSONArray(ctx context.Context, client *http.Client, targetURL, accessToken string) ([]map[string]any, error) {
+func getJSONArrayPage(ctx context.Context, client *http.Client, targetURL, accessToken string) ([]map[string]any, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Accept", "application/json")
@@ -589,28 +611,121 @@ func getJSONArray(ctx context.Context, client *http.Client, targetURL, accessTok
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProviderResponseBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if len(body) > maxProviderResponseBytes {
-		return nil, fmt.Errorf("provider response exceeded %d bytes", maxProviderResponseBytes)
+		return nil, "", fmt.Errorf("provider response exceeded %d bytes", maxProviderResponseBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("provider returned HTTP %d", resp.StatusCode)
+		return nil, "", &providerHTTPError{statusCode: resp.StatusCode}
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	var out []map[string]any
 	if err := dec.Decode(&out); err != nil {
+		return nil, "", err
+	}
+	return out, parseNextLinkURL(resp.Header.Values("Link")), nil
+}
+
+func fetchGitHubEmails(ctx context.Context, client *http.Client, emailsURL, accessToken string) ([]map[string]any, error) {
+	baseParsed, err := url.Parse(emailsURL)
+	if err != nil {
 		return nil, err
 	}
-	return out, nil
+
+	var all []map[string]any
+	visited := make(map[string]struct{}, maxGitHubEmailPages)
+	nextURL := emailsURL
+
+	for page := 0; page < maxGitHubEmailPages && nextURL != ""; page++ {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if _, seen := visited[nextURL]; seen {
+			break
+		}
+		visited[nextURL] = struct{}{}
+
+		entries, rawNext, err := getJSONArrayPage(ctx, client, nextURL, accessToken)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, entries...)
+
+		// Early stop as soon as we see a primary+verified address (highest priority).
+		if hasPrimaryVerifiedGitHubEmail(entries) {
+			break
+		}
+
+		if rawNext == "" {
+			break
+		}
+		resolved, err := baseParsed.Parse(rawNext)
+		if err != nil {
+			break
+		}
+		// Never forward the access token to a different scheme or host.
+		if !strings.EqualFold(resolved.Scheme, baseParsed.Scheme) || !strings.EqualFold(resolved.Host, baseParsed.Host) {
+			break
+		}
+		nextURL = resolved.String()
+	}
+
+	return all, nil
+}
+
+func hasPrimaryVerifiedGitHubEmail(entries []map[string]any) bool {
+	for _, entry := range entries {
+		if nonEmptyMapString(entry, "email") == "" {
+			continue
+		}
+		isPrimary, _ := entry["primary"].(bool)
+		isVerified, _ := entry["verified"].(bool)
+		if isPrimary && isVerified {
+			return true
+		}
+	}
+	return false
+}
+
+func parseNextLinkURL(linkHeaders []string) string {
+	for _, header := range linkHeaders {
+		for _, part := range strings.Split(header, ",") {
+			part = strings.TrimSpace(part)
+			if !strings.HasPrefix(part, "<") {
+				continue
+			}
+			end := strings.IndexByte(part, '>')
+			if end <= 1 {
+				continue
+			}
+			rawURL := strings.TrimSpace(part[1:end])
+			params := strings.Split(part[end+1:], ";")
+			for _, param := range params {
+				k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+				if !ok || !strings.EqualFold(strings.TrimSpace(k), "rel") {
+					continue
+				}
+				v = strings.Trim(strings.TrimSpace(v), `"`)
+				for _, rel := range strings.Fields(v) {
+					if strings.EqualFold(rel, "next") {
+						return rawURL
+					}
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func postJSONObject(ctx context.Context, client *http.Client, targetURL, accessToken string, payload any) (map[string]any, error) {
@@ -641,7 +756,7 @@ func postJSONObject(ctx context.Context, client *http.Client, targetURL, accessT
 		return nil, fmt.Errorf("provider response exceeded %d bytes", maxProviderResponseBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("provider returned HTTP %d", resp.StatusCode)
+		return nil, &providerHTTPError{statusCode: resp.StatusCode}
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(body))
@@ -710,25 +825,30 @@ func exchangeOAuthCode(
 	}
 
 	var raw struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		TokenType    string `json:"token_type"`
-		Scope        string `json:"scope"`
-		ExpiresIn    int64  `json:"expires_in"`
-		IDToken      string `json:"id_token"`
-		Error        string `json:"error"`
+		AccessToken  string     `json:"access_token"`
+		RefreshToken string     `json:"refresh_token"`
+		TokenType    string     `json:"token_type"`
+		Scope        oauthScope `json:"scope"`
+		ExpiresIn    int64      `json:"expires_in"`
+		IDToken      string     `json:"id_token"`
+		Error        string     `json:"error"`
 	}
 
-	if err := json.Unmarshal(body, &raw); err != nil {
-		// GitHub can occasionally return form-encoded responses if Accept is ignored.
-		vals, parseErr := url.ParseQuery(string(body))
-		if parseErr != nil || vals.Get("access_token") == "" {
+	trimmedBody := bytes.TrimSpace(body)
+	if len(trimmedBody) > 0 && trimmedBody[0] == '{' {
+		if err := json.Unmarshal(trimmedBody, &raw); err != nil {
 			return nil, wrapError(ErrTokenExchange, "invalid token response", err)
+		}
+	} else {
+		// GitHub can occasionally return form-encoded responses if Accept is ignored.
+		vals, parseErr := url.ParseQuery(string(trimmedBody))
+		if parseErr != nil || (vals.Get("access_token") == "" && vals.Get("error") == "") {
+			return nil, wrapError(ErrTokenExchange, "invalid token response", parseErr)
 		}
 		raw.AccessToken = vals.Get("access_token")
 		raw.RefreshToken = vals.Get("refresh_token")
 		raw.TokenType = vals.Get("token_type")
-		raw.Scope = vals.Get("scope")
+		raw.Scope = oauthScope(vals.Get("scope"))
 		if exp, e := strconv.ParseInt(vals.Get("expires_in"), 10, 64); e == nil {
 			raw.ExpiresIn = exp
 		}
@@ -746,7 +866,7 @@ func exchangeOAuthCode(
 		AccessToken:  raw.AccessToken,
 		RefreshToken: raw.RefreshToken,
 		TokenType:    raw.TokenType,
-		Scope:        raw.Scope,
+		Scope:        string(raw.Scope),
 		ExpiresIn:    raw.ExpiresIn,
 		IDToken:      raw.IDToken,
 	}
@@ -755,6 +875,39 @@ func exchangeOAuthCode(
 		tok.ExpiresAt = &exp
 	}
 	return tok, nil
+}
+
+type oauthScope string
+
+func (s *oauthScope) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*s = ""
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var str string
+		if err := json.Unmarshal(trimmed, &str); err != nil {
+			return err
+		}
+		*s = oauthScope(str)
+		return nil
+	}
+	if trimmed[0] == '[' {
+		var list []string
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return err
+		}
+		parts := make([]string, 0, len(list))
+		for _, item := range list {
+			if item = strings.TrimSpace(item); item != "" {
+				parts = append(parts, item)
+			}
+		}
+		*s = oauthScope(strings.Join(parts, " "))
+		return nil
+	}
+	return fmt.Errorf("oauth scope must be a string or string array")
 }
 
 func firstNonEmpty(values ...string) string {

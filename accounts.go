@@ -205,6 +205,8 @@ type Resolution struct {
 }
 
 // AccountStore persists SocialAccount links. Implementations must be concurrency-safe.
+// Persistent database stores should enforce uniqueness on (provider, issuer, provider_user_id)
+// and (user_id, provider, issuer).
 type AccountStore interface {
 	FindByProviderIdentity(ctx context.Context, provider, issuer, providerUserID string) (*SocialAccount, error)
 	UserHasProvider(ctx context.Context, userID, provider, issuer string) (bool, error)
@@ -215,6 +217,12 @@ type AccountStore interface {
 	UnlinkByID(ctx context.Context, userID string, accountID int64, hasOtherAuthMethod bool) error
 	UnlinkAllForUser(ctx context.Context, userID string) (int64, error)
 	PurgeAllStoredTokens(ctx context.Context, now time.Time) (int64, error)
+}
+
+// TransactionalAccountStore is optionally implemented by AccountStore backends that support
+// running ResolveLogin's user creation and social account insertion in a single transaction.
+type TransactionalAccountStore interface {
+	WithTransaction(ctx context.Context, fn func(ctx context.Context) error) error
 }
 
 // RefreshUpdate describes an update-only refresh of an existing social link.
@@ -247,7 +255,12 @@ func NewMemoryAccountStore() *MemoryAccountStore {
 	}
 }
 
-func (m *MemoryAccountStore) FindByProviderIdentity(_ context.Context, provider, issuer, providerUserID string) (*SocialAccount, error) {
+func (m *MemoryAccountStore) FindByProviderIdentity(ctx context.Context, provider, issuer, providerUserID string) (*SocialAccount, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, acc := range m.accounts {
@@ -259,7 +272,12 @@ func (m *MemoryAccountStore) FindByProviderIdentity(_ context.Context, provider,
 	return nil, nil
 }
 
-func (m *MemoryAccountStore) UserHasProvider(_ context.Context, userID, provider, issuer string) (bool, error) {
+func (m *MemoryAccountStore) UserHasProvider(ctx context.Context, userID, provider, issuer string) (bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, acc := range m.accounts {
@@ -270,7 +288,12 @@ func (m *MemoryAccountStore) UserHasProvider(_ context.Context, userID, provider
 	return false, nil
 }
 
-func (m *MemoryAccountStore) ListForUser(_ context.Context, userID string) ([]SocialAccount, error) {
+func (m *MemoryAccountStore) ListForUser(ctx context.Context, userID string) ([]SocialAccount, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var out []SocialAccount
@@ -297,9 +320,20 @@ func (m *MemoryAccountStore) ListForUser(_ context.Context, userID string) ([]So
 	return out, nil
 }
 
-func (m *MemoryAccountStore) Insert(_ context.Context, account SocialAccount) (SocialAccount, error) {
+func (m *MemoryAccountStore) Insert(ctx context.Context, account SocialAccount) (SocialAccount, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return SocialAccount{}, err
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.accounts == nil {
+		m.accounts = make(map[int64]SocialAccount)
+		if m.nextID <= 0 {
+			m.nextID = 1
+		}
+	}
 	for _, existing := range m.accounts {
 		if existing.Provider == account.Provider && existing.Issuer == account.Issuer && existing.ProviderUserID == account.ProviderUserID {
 			if existing.UserID != account.UserID {
@@ -318,7 +352,12 @@ func (m *MemoryAccountStore) Insert(_ context.Context, account SocialAccount) (S
 	return cloneSocialAccount(cp), nil
 }
 
-func (m *MemoryAccountStore) RefreshExisting(_ context.Context, accountID int64, userID string, u RefreshUpdate) (SocialAccount, error) {
+func (m *MemoryAccountStore) RefreshExisting(ctx context.Context, accountID int64, userID string, u RefreshUpdate) (SocialAccount, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return SocialAccount{}, err
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	existing, ok := m.accounts[accountID]
@@ -353,7 +392,12 @@ func (m *MemoryAccountStore) RefreshExisting(_ context.Context, accountID int64,
 	return cloneSocialAccount(existing), nil
 }
 
-func (m *MemoryAccountStore) Unlink(_ context.Context, userID, provider, issuer string, hasOtherAuthMethod bool) error {
+func (m *MemoryAccountStore) Unlink(ctx context.Context, userID, provider, issuer string, hasOtherAuthMethod bool) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var matched []int64
@@ -380,7 +424,12 @@ func (m *MemoryAccountStore) Unlink(_ context.Context, userID, provider, issuer 
 	return nil
 }
 
-func (m *MemoryAccountStore) UnlinkByID(_ context.Context, userID string, accountID int64, hasOtherAuthMethod bool) error {
+func (m *MemoryAccountStore) UnlinkByID(ctx context.Context, userID string, accountID int64, hasOtherAuthMethod bool) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	target, ok := m.accounts[accountID]
@@ -402,7 +451,12 @@ func (m *MemoryAccountStore) UnlinkByID(_ context.Context, userID string, accoun
 	return nil
 }
 
-func (m *MemoryAccountStore) UnlinkAllForUser(_ context.Context, userID string) (int64, error) {
+func (m *MemoryAccountStore) UnlinkAllForUser(ctx context.Context, userID string) (int64, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var deleted int64
@@ -415,7 +469,12 @@ func (m *MemoryAccountStore) UnlinkAllForUser(_ context.Context, userID string) 
 	return deleted, nil
 }
 
-func (m *MemoryAccountStore) PurgeAllStoredTokens(_ context.Context, now time.Time) (int64, error) {
+func (m *MemoryAccountStore) PurgeAllStoredTokens(ctx context.Context, now time.Time) (int64, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var updated int64
